@@ -52,6 +52,8 @@ class UnifiedIncomingMessage(BaseModel):
 
 class NLUResult(BaseModel):
     intent: IntentType = IntentType.UNKNOWN
+    clarification: Optional[str] = None
+    time_expression: Optional[str] = None
     title: Optional[str] = None
     description: Optional[str] = None
     start_time: Optional[datetime] = None

@@ -48,13 +48,12 @@ class Orchestrator:
         if raw.isdigit():
             return await repo.get_task(int(raw))
         pending = await repo.list_tasks(status="pending")
-        for t in pending:
-            if t.title == raw:
-                return t
-        for t in pending:
-            if raw in (t.title or "") or (t.title or "") in raw:
-                return t
-        return None
+        matches = [t for t in pending if t.title == raw]
+        if not matches:
+            matches = [t for t in pending if raw in (t.title or "") or (t.title or "") in raw]
+        if len(matches) > 1:
+            raise ValueError("匹配到多个同名或相似任务，请引用具体任务或使用 #编号")
+        return matches[0] if matches else None
 
     async def handle_message(self, msg: UnifiedIncomingMessage) -> Optional[str]:
         key = (msg.channel.value, msg.sender_id, msg.message_id)
@@ -95,7 +94,13 @@ class Orchestrator:
             task = await repo.get_task_by_msg_id(msg.channel.value, msg.reply_to_msg_id)
             if task is None:
                 return "未找到这条引用对应的任务，请引用机器人发出的任务确认或提醒消息。", None
-        result = await nlu_engine.parse(msg.text, has_reply=task is not None)
+        reference = (task.deadline or task.start_time) if task else None
+        result = await nlu_engine.parse(
+            msg.text, has_reply=task is not None,
+            reference_time=self._local(reference) if reference else None,
+        )
+        if result.clarification:
+            return result.clarification, task
         if result.intent == IntentType.QUERY_PENDING:
             return await self._pending(msg), None
         # 免引用跨端匹配：当未引用消息但表达了修改/完成/取消意图且带有 #编号 或 事项名称 时，在全局待办池中查找目标任务
@@ -131,6 +136,15 @@ class Orchestrator:
             is_ddl = task.task_type == "memo_ddl"
             field = "deadline" if is_ddl else "start_time"
             old_time = getattr(task, field)
+            if result.time_expression:
+                from backend.core.temporal import parse_datetime
+                resolved = parse_datetime(
+                    result.time_expression, nlu_engine._now(),
+                    reference=self._local(old_time) if old_time else None,
+                )
+                if resolved is None:
+                    return "未能确定新的日期和时刻，请补充完整时间。", task
+                result.start_time = result.deadline = resolved
             new_dt = (result.deadline or result.end_time or result.start_time) if is_ddl else (result.start_time or result.deadline or result.end_time)
             if result.snooze_minutes is not None:
                 if result.snooze_minutes <= 0 or old_time is None:

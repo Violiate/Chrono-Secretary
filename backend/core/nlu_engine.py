@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import collections
-import collections.abc
 import json
 import logging
 import re
@@ -13,12 +11,12 @@ import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-for _attr in ("Mapping", "MutableMapping", "Sequence", "MutableSequence", "Set", "MutableSet", "Callable", "Iterable", "Iterator"):
-    if not hasattr(collections, _attr) and hasattr(collections.abc, _attr):
-        setattr(collections, _attr, getattr(collections.abc, _attr))
-
 from backend.core.config_manager import config_manager
 from backend.core.schemas import IntentType, NLUResult
+from backend.core.temporal import (
+    parse_datetime as _parse_cn_datetime, TEMPORAL_PATTERN as _DT_PART_PATTERN,
+    normalize, number as _number, DATE,
+)
 
 logger = logging.getLogger(__name__)
 _NUMBER = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百]+(?:个半)?|半)"
@@ -62,30 +60,6 @@ def _sync_post_chat_completions(endpoint: str, api_key: str, payload: dict, time
         return int(exc.code), err_body
 
 
-def _number(text: str) -> float:
-    text = text.strip()
-    if text in ("半", "半个"):
-        return 0.5
-    if text.endswith("个半") and len(text) > 2:
-        return _number(text[:-2]) + 0.5
-    if text.endswith("个") and len(text) > 1:
-        text = text[:-1]
-    try:
-        return float(text)
-    except ValueError:
-        digits = dict(zip("零〇一二两三四五六七八九", [0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9]))
-        total, current = 0, 0
-        for char in text:
-            if char in digits:
-                current = digits[char]
-            elif char in "十百":
-                total += (current or 1) * (10 if char == "十" else 100)
-                current = 0
-            else:
-                raise ValueError("Unsupported Chinese number")
-        return float(total + current)
-
-
 def _duration_to_minutes(num_str: str, unit: str) -> int:
     num_clean = num_str.strip()
     if num_clean in ("半", "半个") and unit in ("小时", "钟头", "天"):
@@ -101,121 +75,6 @@ def _minutes(match: re.Match) -> int:
     return _duration_to_minutes(match.group("number"), match.group("unit"))
 
 
-def _parse_cn_datetime(expr: str, now: datetime, default_date: datetime | None = None) -> datetime | None:
-    """确定性解析常见中文日期时间表达式（如 '半个小时后'、'11-07 11:52'、'11月5日23:59'、'明天下午3点'）。"""
-    s = expr.strip(" ，。！？!?；;、\t\r\n")
-    if not s:
-        return None
-
-    # 0. 纯相对时长：如 "半个小时后"、"30分钟后"、"2小时后"、"3天后"
-    m_rel_dur = re.fullmatch(rf"{_DURATION}\s*(?:之)?后", s)
-    if m_rel_dur:
-        try:
-            mins = _minutes(m_rel_dur)
-            return now + timedelta(minutes=mins)
-        except ValueError:
-            return None
-
-    # 1. X天后的 HH:MM / X天后下午3点
-    m_rel_day = re.match(
-        rf"^(?P<d>{_NUMBER})\s*天(?:之)?后(?:的)?\s*(?P<rest>.*)$", s
-    )
-    base_date = (default_date or now).date()
-    rest = s
-    has_date_part = default_date is not None
-
-    if m_rel_day:
-        try:
-            days = int(_number(m_rel_day.group("d")))
-            base_date = (now + timedelta(days=days)).date()
-            rest = m_rel_day.group("rest").strip()
-            has_date_part = True
-        except ValueError:
-            return None
-    else:
-        # 2. 今天 / 明天 / 后天 / 大后天
-        m_day_word = re.match(r"^(?P<w>今天|今日|明天|明日|后天|大后天)\s*(?P<rest>.*)$", s)
-        if m_day_word:
-            offset = {"今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2, "大后天": 3}[m_day_word.group("w")]
-            base_date = (now + timedelta(days=offset)).date()
-            rest = m_day_word.group("rest").strip()
-            has_date_part = True
-        else:
-            # 3. (YYYY年/-/. )? M月D日/号 或 MM-DD / MM/DD / MM.DD
-            m_md = re.match(
-                r"^(?:(?P<y>\d{4})\s*[年/.-])?\s*(?P<m>\d{1,2})\s*(?:月|[-/.])\s*(?P<d>\d{1,2})\s*(?:日|号)?(?:\s+|\b)(?P<rest>.*)$",
-                s,
-            ) or re.match(
-                r"^(?:(?P<y>\d{4})\s*[年/.-])?\s*(?P<m>\d{1,2})\s*(?:月\s*(?P<d>\d{1,2})\s*(?:日|号)?)(?P<rest>.*)$",
-                s,
-            )
-            if m_md:
-                year = int(m_md.group("y")) if m_md.group("y") else now.year
-                month, day = int(m_md.group("m")), int(m_md.group("d"))
-                try:
-                    candidate = datetime(year, month, day, tzinfo=now.tzinfo).date()
-                    # 仅当无年份且日期比当前早超过 60 天（如跨年 12 月提次年 1 月）才顺延到下一年；
-                    # 避免 10-29 解析 "10-27 11:52至11-07 11:52" 时把刚过去的开始时间 10-27 误推到明年
-                    if not m_md.group("y") and (now.date() - candidate).days > 60:
-                        candidate = datetime(year + 1, month, day, tzinfo=now.tzinfo).date()
-                    base_date = candidate
-                    rest = m_md.group("rest").strip()
-                    has_date_part = True
-                except ValueError:
-                    return None
-
-    # 解析时刻部分 (如 23:59, 11:52:00, 下午3点半, 晚上8点, 17时30分)
-    if not rest:
-        if not has_date_part:
-            return None
-        return datetime(base_date.year, base_date.month, base_date.day, 23, 59, tzinfo=now.tzinfo)
-
-    m_time = re.match(
-        r"^(?P<meridiem>凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*"
-        r"(?P<h>\d{1,2}|[零〇一二两三四五六七八九十]+)\s*(?:[:：点时])\s*"
-        r"(?:(?P<half>半)|(?P<min>\d{1,2}|[零〇一二两三四五六七八九十]+)\s*分?(?:\s*[:：]?\s*\d{1,2}\s*秒?)?)?$",
-        rest,
-    )
-    if not m_time:
-        return None
-    try:
-        hour = int(_number(m_time.group("h")))
-        if m_time.group("half"):
-            minute = 30
-        elif m_time.group("min"):
-            minute = int(_number(m_time.group("min")))
-        else:
-            minute = 0
-    except ValueError:
-        return None
-
-    meridiem = m_time.group("meridiem") or ""
-    if meridiem in ("下午", "傍晚", "晚上", "晚间") and hour < 12:
-        hour += 12
-    elif meridiem == "中午" and hour < 11:
-        hour += 12
-    elif not meridiem and not has_date_part and hour <= 12:
-        if 1 <= hour <= 7:
-            hour += 12
-
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-
-    dt = datetime(base_date.year, base_date.month, base_date.day, hour, minute, tzinfo=now.tzinfo)
-    if not has_date_part and dt <= now:
-        dt += timedelta(days=1)
-    return dt
-
-
-_DT_PART_PATTERN = (
-    r"(?:"
-    r"(?:(?:\d{4}\s*[年/.-])?\d{1,2}\s*(?:月|[-/.])\s*\d{1,2}\s*(?:日|号)?|今天|今日|明天|明日|后天|大后天)"
-    r"(?:\s*(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*\d{1,2}\s*[:：点时]\s*(?:半|\d{1,2}\s*分?(?:\s*[:：]\s*\d{1,2}\s*秒?)?)?)?"
-    r"|"
-    r"(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*\d{1,2}\s*[:：点时]\s*(?:半|\d{1,2}\s*分?(?:\s*[:：]\s*\d{1,2}\s*秒?)?)"
-    r")"
-)
-
 _TIME_RANGE_RE = re.compile(
     rf"(?P<label>(?:作答|提交|截止|开放|有效|考试|活动|会议|开始|结束|持续|起止)?(?:时间|日期|期限)\s*[:：]\s*)?"
     rf"(?P<start>{_DT_PART_PATTERN})\s*(?:至|到|~|～|—|–|--|\s-\s|to)\s*(?P<end>{_DT_PART_PATTERN})",
@@ -223,7 +82,7 @@ _TIME_RANGE_RE = re.compile(
 )
 
 
-def _parse_quote_reply_time(text: str, now: datetime) -> datetime | None:
+def _parse_quote_reply_time(text: str, now: datetime, reference: datetime | None = None) -> datetime | None:
     """通用引用回复时间提取：支持 '截止时间是11-07 11:52'、'改到明天下午3点'、'11-07 11:52截止'、纯时间等。"""
     cleaned = text.strip(" ，。！？!?；;\t\r\n")
     # 去除常见口语前缀与后缀
@@ -241,17 +100,10 @@ def _parse_quote_reply_time(text: str, now: datetime) -> datetime | None:
         stripped,
         flags=re.I,
     ).strip(" ，。！？!?：:")
-    dt = _parse_cn_datetime(stripped, now)
+    dt = _parse_cn_datetime(stripped, now, reference=reference)
     if dt is not None:
         return dt
 
-    # 若包含时间区间（如引用回复 "作答时间:10-27 11:52至11-07 11:52"），取区间结束时间作为新截止时间
-    m_range = _TIME_RANGE_RE.search(cleaned)
-    if m_range:
-        s_dt = _parse_cn_datetime(m_range.group("start"), now)
-        e_dt = _parse_cn_datetime(m_range.group("end"), now, default_date=s_dt)
-        if e_dt is not None:
-            return e_dt
     return None
 
 
@@ -370,12 +222,56 @@ def _extract_advance_minutes(text: str) -> tuple[str, list[int] | None]:
         return cleaned, None
 
 
+_TEMPORAL_SLOT_RE = re.compile(rf"{_DT_PART_PATTERN}|{_DURATION}\s*(?:之)?后")
+
+
+def _parse_single_creation(text: str, now: datetime) -> NLUResult | None:
+    """Extract slots independently of word order; only accept one complete time.
+
+    Complex notices/ranges and recurrence are separate intents, not accidental
+    titles left behind by a partially matched sentence.
+    """
+    body, advances = _extract_advance_minutes(text)
+    body, rrule = _extract_rrule_and_clean_title(body)
+    if re.search(r"每天|每日|每周|每月|工作日|不要|不是|或者|还是", body):
+        return None
+    matches = list(_TEMPORAL_SLOT_RE.finditer(body))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    when = _parse_cn_datetime(match.group(), now)
+    if when is None:
+        return NLUResult(clarification="日期或时刻无效，请检查月份、日期及小时分钟后重发。")
+    title = (body[:match.start()] + " " + body[match.end():]).strip()
+    if re.search(r"改到|改成|改为|推迟|延后|调整到", title):
+        return NLUResult(clarification="请引用要修改的任务，或使用‘#编号 改到具体时间’。")
+    is_ddl = bool(re.search(r"截止|最晚|最迟|DDL|前完成|前交", body, re.I))
+    # Strip instruction words at the slot boundaries, not arbitrary title text.
+    title = re.sub(r"(?:截止(?:时间|日期)?|最晚提交时间|提交截止|DDL)\s*[:：是为]?", " ", title, flags=re.I)
+    title = re.sub(r"(?:请)?提醒我", " ", title)
+    title = re.sub(r"^(?:请|在|于)\s*", "", title.strip())
+    title = re.sub(r"(?:(?:最晚|最迟|要在|在|于)\s*)+$", "", title.strip())
+    title = re.sub(r"^(?:之前|前)\s*(?:把|将)?", "", title.strip())
+    title = re.sub(r"(?:之前|前)?(?:截止)?[吧呀]?$", "", title.strip())
+    title = re.sub(r"\s+", " ", title).strip(" ，,。:：;；")
+    if not title:
+        return NLUResult(clarification="时间已识别，请补充需要提醒的事项名称。")
+    if not is_ddl and re.fullmatch(DATE, match.group().strip()) and not match.group().endswith("后"):
+        return NLUResult(clarification="请补充具体几点提醒；如果是截止日期，请说明‘截止’。")
+    return NLUResult(
+        intent=IntentType.CREATE_MEMO_DDL if is_ddl else IntentType.CREATE_SCHEDULE,
+        title=title, deadline=when if is_ddl else None,
+        start_time=None if is_ddl else when,
+        remind_advance_minutes=advances, rrule_str=rrule,
+    )
+
+
 class NLUEngine:
     def _now(self) -> datetime:
         return datetime.now(ZoneInfo(config_manager.get("timezone", "Asia/Shanghai")))
 
-    async def parse(self, text: str, has_reply: bool = False) -> NLUResult:
-        text = text.strip()
+    async def parse(self, text: str, has_reply: bool = False, reference_time: datetime | None = None) -> NLUResult:
+        text = normalize(text)
         if not text:
             return NLUResult(intent=IntentType.UNKNOWN)
         now = self._now()
@@ -391,9 +287,17 @@ class NLUEngine:
                     return NLUResult(intent=IntentType.MODIFY_TASK, snooze_minutes=_minutes(match))
                 except ValueError:
                     return NLUResult(intent=IntentType.UNKNOWN)
-            reply_dt = _parse_quote_reply_time(text, now)
+            reply_dt = _parse_quote_reply_time(text, now, reference_time)
             if reply_dt is not None:
                 return NLUResult(intent=IntentType.MODIFY_TASK, start_time=reply_dt, deadline=reply_dt)
+            slots = list(_TEMPORAL_SLOT_RE.finditer(text))
+            if len(slots) > 1:
+                return NLUResult(clarification="识别到多个时间，请明确这项任务要改到哪一个日期和时刻。")
+            if slots and _parse_cn_datetime(slots[0].group(), now, reference=reference_time) is None:
+                return NLUResult(clarification="日期或时刻无效，请检查月份、日期及小时分钟后重发。")
+            reminder_body, advances = _extract_advance_minutes(text)
+            if advances is not None and not reminder_body:
+                return NLUResult(intent=IntentType.MODIFY_TASK, remind_advance_minutes=advances)
         elif re.fullmatch(r"(?:我?还有什么(?:事|事情|任务|作业)?没做(?:完)?(?:的)?|未完成(?:事项|列表)?|待办列表|查(?:看)?(?:日程|待办)|(?:最近)?有什么DDL|查看待办)", compact, re.I):
             return NLUResult(intent=IntentType.QUERY_PENDING)
 
@@ -431,7 +335,10 @@ class NLUEngine:
                 dt = _parse_cn_datetime(m_named_resched.group("time_expr"), now)
                 t_name = m_named_resched.group("target").strip()
                 if dt is not None and t_name:
-                    return NLUResult(intent=IntentType.MODIFY_TASK, title=t_name, start_time=dt, deadline=dt)
+                    return NLUResult(intent=IntentType.MODIFY_TASK, title=t_name,
+                                     time_expression=m_named_resched.group("time_expr"),
+                                     start_time=dt, deadline=dt)
+                return NLUResult(clarification="未能确定新的时间，请检查日期和时刻，或引用任务后说明修改内容。")
 
             m_named_done = re.fullmatch(r"(?:把|将)?\s*(?P<target>.+?)\s*(?:设为|标记为)?(?:已完成|做完了|搞定了|做好了)", text.strip(" ，。！？!?"))
             if m_named_done and len(m_named_done.group("target").strip()) >= 2:
@@ -446,89 +353,14 @@ class NLUEngine:
             if range_res is not None:
                 return range_res
 
-            # L1-A: DDL 备忘录句式（支持“事项+时间+截止”、“事项 截止时间: XXX”、“时间+事项+截止”）
-            body_text, adv_mins = _extract_advance_minutes(text)
-            m_ddl_labeled = re.match(
-                r"^(?P<title>.+?)\s*(?:[，,；;\s]+|\n+)(?:截止(?:时间|日期)?|DDL|最晚提交时间|提交截止)\s*(?:是|为|[:：])?\s*(?P<time_expr>.+?)\s*(?:前|之前)?(?:截止)?$",
-                body_text,
-                flags=re.I | re.S,
-            )
-            if m_ddl_labeled:
-                ddl_dt = _parse_cn_datetime(m_ddl_labeled.group("time_expr"), now)
-                title_clean = re.sub(r"^(?:提醒我|请提醒我)\s*", "", m_ddl_labeled.group("title")).strip(" ，。：:\n")
-                if ddl_dt is not None and title_clean:
-                    return NLUResult(
-                        intent=IntentType.CREATE_MEMO_DDL,
-                        title=title_clean,
-                        deadline=ddl_dt,
-                        remind_advance_minutes=adv_mins,
-                    )
+            result = _parse_single_creation(text, now)
+            if result is not None:
+                return result
 
-            m_ddl_tail = re.match(
-                rf"^(?P<title>.+?)\s*(?:最晚|最迟)?(?:要在|在|于)?\s*(?P<time_expr>(?:\d{{4}}[年/.-])?\d{{1,2}}(?:月|[-/.])\d{{1,2}}[日号]?.*|{_DURATION}\s*(?:之)?后.*|(?:今天|今日|明天|明日|后天|大后天).*)\s*(?:前|之前)?截止(?:吧)?$",
-                body_text,
-            )
-            m_ddl_head = re.match(
-                rf"^(?:在|于)?\s*(?P<time_expr>{_DURATION}\s*(?:之)?后|(?:\d{{4}}[年/.-])?\d{{1,2}}(?:月|[-/.])\d{{1,2}}[日号]?(?:\s*(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*\d{{1,2}}[:：点时](?:半|\d{{1,2}}分?)?)?|(?:今天|今日|明天|明日|后天|大后天)(?:\s*(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*(?:\d{{1,2}}|[零〇一二两三四五六七八九十]+)\s*[:：点时](?:半|\d{{1,2}}\s*分?)?)?)\s*(?:前|之前)?\s*(?:把|将|要)?(?P<title>.+?)\s*(?:最晚|最迟)?截止(?:吧)?$",
-                body_text,
-            )
-            m_ddl = m_ddl_head or m_ddl_tail
-            if m_ddl:
-                ddl_dt = _parse_cn_datetime(m_ddl.group("time_expr"), now)
-                title_clean = re.sub(r"^(?:提醒我|请提醒我)\s*", "", m_ddl.group("title")).strip(" ，。：:")
-                if ddl_dt is not None and title_clean:
-                    return NLUResult(
-                        intent=IntentType.CREATE_MEMO_DDL,
-                        title=title_clean,
-                        deadline=ddl_dt,
-                        remind_advance_minutes=adv_mins,
-                    )
-
-            # L1-B: 相对时间与显式日期时刻日程（如 "30分钟后提醒我拿快递"、"明天上午11点联系吉祥航空留个座位"）
-            body_sched, sched_adv = _extract_advance_minutes(text)
-            body_sched, rrule = _extract_rrule_and_clean_title(body_sched)
-            m_rel1 = re.fullmatch(rf"(?:请)?提醒我\s*{_DURATION}\s*(?:之)?后\s*(?:去|要|得)?(?P<title>.+)", body_sched)
-            m_rel2 = re.fullmatch(rf"{_DURATION}\s*(?:之)?后\s*(?:(?:请)?提醒我\s*)?(?:去|要|得)?(?P<title>.+)", body_sched)
-            match = m_rel1 or m_rel2
-            if match and not re.search(r"截止|最晚|最迟|DDL", match.group("title"), re.I):
-                try:
-                    minutes = _minutes(match)
-                    import dateparser
-                    parsed = dateparser.parse(f"in {minutes} minutes", languages=["en"], settings={
-                        "RELATIVE_BASE": now, "RETURN_AS_TIMEZONE_AWARE": True,
-                        "TIMEZONE": str(now.tzinfo),
-                    })
-                    return NLUResult(
-                        intent=IntentType.CREATE_SCHEDULE,
-                        title=match.group("title").strip(" ，。"),
-                        start_time=parsed or now + timedelta(minutes=minutes),
-                        rrule_str=rrule,
-                        remind_advance_minutes=sched_adv,
-                    )
-                except (ValueError, OverflowError):
-                    return NLUResult(intent=IntentType.UNKNOWN)
-
-            m_abs_sched = re.fullmatch(
-                r"(?:(?:请)?提醒我\s*)?"
-                r"(?P<dt_expr>(?:(?:\d{4}\s*[年/.-])?\d{1,2}\s*(?:月|[-/.])\s*\d{1,2}\s*(?:日|号)?|今天|今日|明天|明日|后天|大后天)"
-                r"\s*(?:凌晨|早上|上午|中午|下午|傍晚|晚上|晚间)?\s*(?:\d{1,2}|[零〇一二两三四五六七八九十]+)\s*[:：点时]\s*(?:半|(?:\d{1,2}|[零〇一二两三四五六七八九十]+)\s*分?)?)"
-                r"\s*(?:(?:请)?提醒我\s*)?(?:去|要|得)?(?P<title>.+)",
-                body_sched,
-            )
-            if m_abs_sched:
-                raw_title = m_abs_sched.group("title").strip(" ，。")
-                if raw_title and not re.match(r"^(?:前|之前|以前|至|到|~|～|-)", raw_title) and not re.search(r"截止|最晚|最迟|DDL", raw_title, re.I):
-                    sched_dt = _parse_cn_datetime(m_abs_sched.group("dt_expr"), now)
-                    if sched_dt is not None:
-                        return NLUResult(
-                            intent=IntentType.CREATE_SCHEDULE,
-                            title=raw_title,
-                            start_time=sched_dt,
-                            rrule_str=rrule,
-                            remind_advance_minutes=sched_adv,
-                        )
-
-        return await self._parse_llm(text, has_reply)
+        result = await self._parse_llm(text, has_reply, now=now, reference_time=reference_time)
+        if result.intent == IntentType.UNKNOWN and not result.clarification:
+            result.clarification = "未能确定这句话的操作和时间，请说明具体日期、时刻及事项；修改已有事项请引用对应任务。"
+        return result
 
     async def parse_message(self, text: str, has_reply: bool = False) -> NLUResult:
         return await self.parse(text, has_reply=has_reply)
@@ -575,18 +407,20 @@ class NLUEngine:
             result.deadline = None
         return result
 
-    async def _parse_llm(self, text: str, has_reply: bool) -> NLUResult:
+    async def _parse_llm(self, text: str, has_reply: bool, *, now: datetime | None = None, reference_time: datetime | None = None) -> NLUResult:
         key = config_manager.get("llm_api_key", "")
         if not key:
             return NLUResult(intent=IntentType.UNKNOWN)
-        now = self._now()
+        now = now or self._now()
         prompt = (
             "你是中文日程与备忘录秘书的意图与槽位提取器。"
             f"当前精确本地时间为 {now.isoformat(timespec='seconds')}，"
             f"星期{['一','二','三','四','五','六','日'][now.weekday()]}，时区 {now.tzinfo}。"
             f"当前消息是否引用了已有任务（has_reply）：{has_reply}。\n"
             "请只输出一个严格的 JSON 对象（不要使用 ```json 代码块包裹），包含以下字段：\n"
-            "intent, title, description, start_time, end_time, deadline, offset_minutes, rrule_str, remind_advance_minutes, snooze_minutes（缺失项填 null）。\n"
+            "intent, title, description, start_time, end_time, deadline, offset_minutes, rrule_str, remind_advance_minutes, snooze_minutes, clarification（缺失项填 null）。\n"
+            f"被引用任务原时间：{reference_time.isoformat() if reference_time else '无'}。仅改时刻保留原日期，仅改日期保留原时刻。\n"
+            "遇到否定、多个候选时间或缺失关键信息时，返回 unknown 和 clarification，禁止猜测。\n"
             "核心规则：\n"
             "1. intent 取值只能是：create_schedule, create_memo_ddl, modify_task, complete_task, cancel_task, query_pending, unknown。\n"
             "2. 当 has_reply=True（用户引用了某条已有事项）时：用户的自然语言（如'截止时间是11-07 11:52'、'改到明天下午3点'、'提前2小时提醒'）是在修改该事项！此时 intent 必须为 modify_task，将新时间填入 start_time 和 deadline，end_time 填 null，title 填 null。\n"
@@ -628,12 +462,12 @@ class NLUEngine:
             offset_val = payload.pop("offset_minutes", None)
             if isinstance(offset_val, (int, float)) and offset_val > 0:
                 computed_dt = now + timedelta(minutes=int(offset_val))
-                if payload.get("intent") == "create_memo_ddl" and not payload.get("deadline"):
+                if payload.get("intent") == "create_memo_ddl":
                     payload["deadline"] = computed_dt
-                elif payload.get("intent") == "create_schedule" and not payload.get("start_time"):
+                elif payload.get("intent") == "create_schedule":
                     payload["start_time"] = computed_dt
                 elif payload.get("intent") == "modify_task" and not payload.get("snooze_minutes"):
-                    payload["snooze_minutes"] = int(offset_val)
+                    payload["start_time"] = payload["deadline"] = computed_dt
 
             if isinstance(payload.get("remind_advance_minutes"), (int, float)):
                 payload["remind_advance_minutes"] = [int(payload["remind_advance_minutes"])]
@@ -645,7 +479,14 @@ class NLUEngine:
                     if cn_dt is not None:
                         payload[dt_field] = cn_dt
 
-            result = self._normalize_llm_result(NLUResult(**payload), text, has_reply, now)
+            parsed_result = NLUResult(**payload)
+            for field in ("start_time", "end_time", "deadline"):
+                value = getattr(parsed_result, field)
+                if value is not None:
+                    setattr(parsed_result, field, value.replace(tzinfo=now.tzinfo) if value.tzinfo is None else value.astimezone(now.tzinfo))
+            # The model does not control deferred local expressions or task IDs.
+            parsed_result.time_expression = None
+            result = self._normalize_llm_result(parsed_result, text, has_reply, now)
             if not has_reply and not result.title and result.intent in {IntentType.MODIFY_TASK, IntentType.COMPLETE_TASK, IntentType.CANCEL_TASK}:
                 return NLUResult(intent=IntentType.UNKNOWN)
             return result
