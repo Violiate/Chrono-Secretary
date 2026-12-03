@@ -28,6 +28,17 @@ DEFAULT_CONFIGS: dict[str, Any] = {
     "google_credentials": {}, "google_credentials_json": "",
     "google_client_id": "", "google_client_secret": "",
     "google_refresh_token": "",
+    "embedding_base_url": "",
+    "embedding_api_key": "",
+    "embedding_model": "",
+    "agent_max_steps": 8,
+    "agent_max_tokens_per_request": 16000,
+    "agent_sleep_start_hour": 23,
+    "agent_sleep_end_hour": 7,
+    "mcp_bearer_token": "",
+    "mcp_servers": [],
+    "a2a_agent_name": "Chrono Secretary",
+    "a2a_public_url": "http://localhost:8000",
 }
 
 

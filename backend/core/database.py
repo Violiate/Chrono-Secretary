@@ -17,18 +17,18 @@ SQLite + SQLModel 异步数据层（DeepSeek 负责 / 阶段 D1）。
   通过 property 自动序列化 / 反序列化（任务书硬性要求）。
 """
 
+import json
+import logging
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Union
 
-from sqlalchemy import Column, DateTime
+from sqlalchemy import Column, DateTime, event, text
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlmodel import Field, SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
-
-import json
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -39,19 +39,44 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[2]
 DATA_DIR: Path = PROJECT_ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_FILE: Path = DATA_DIR / "chrono.db"
+DB_FILE: Path = Path(os.environ.get("CHRONO_DB_PATH") or (DATA_DIR / "chrono.db"))
+DB_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-# 用 URL.create 而不是手拼字符串：Windows 中文路径 / 空格不会被 URL 解析破坏。
-DATABASE_URL = URL.create(drivername="sqlite+aiosqlite", database=str(DB_FILE))
 
-engine: AsyncEngine = create_async_engine(
-    DATABASE_URL,
-    echo=False,
-    future=True,
-    # aiosqlite 在线程池里跑，必须允许跨线程；
-    # timeout=30 让并发写时等待锁而不是立刻抛 "database is locked"。
-    connect_args={"check_same_thread": False, "timeout": 30},
-)
+def _build_database_url(db_file: Path) -> URL:
+    # 用 URL.create 而不是手拼字符串：Windows 中文路径 / 空格不会被 URL 解析破坏。
+    return URL.create(drivername="sqlite+aiosqlite", database=str(db_file))
+
+
+def _attach_sqlite_pragmas(async_engine: AsyncEngine) -> None:
+    @event.listens_for(async_engine.sync_engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA busy_timeout=30000;")
+            cursor.execute("PRAGMA foreign_keys=ON;")
+        finally:
+            cursor.close()
+
+
+def _create_engine_for(db_file: Path) -> AsyncEngine:
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    new_engine = create_async_engine(
+        _build_database_url(db_file),
+        echo=False,
+        future=True,
+        # aiosqlite 在线程池里跑，必须允许跨线程；
+        # timeout=30 让并发写时等待锁而不是立刻抛 "database is locked"。
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    _attach_sqlite_pragmas(new_engine)
+    return new_engine
+
+
+DATABASE_URL = _build_database_url(DB_FILE)
+
+engine: AsyncEngine = _create_engine_for(DB_FILE)
 
 # expire_on_commit=False：commit 之后仍然能直接读对象属性，
 # 否则 async session 关闭后再访问 lazy 属性会触发 IO 异常。
@@ -63,10 +88,46 @@ async_session_factory = async_sessionmaker(
 )
 
 
+def get_db_file() -> Path:
+    """返回当前活跃的 SQLite 数据库路径。"""
+    return DB_FILE
+
+
+def configure_database(db_path: Union[Path, str]) -> None:
+    """将数据库引擎与会话工厂原地切换到指定路径（供测试隔离使用）。"""
+    global DB_FILE, DATABASE_URL, engine
+    target = Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    old_engine = engine
+    DB_FILE = target
+    DATABASE_URL = _build_database_url(target)
+    engine = _create_engine_for(target)
+    async_session_factory.configure(bind=engine)
+    try:
+        old_engine.sync_engine.dispose()
+    except Exception:
+        logger.debug("释放旧 SQLite 引擎连接池时出现非致命异常", exc_info=True)
+
+
 async def create_db_and_tables() -> None:
-    """创建全部表（幂等）。"""
+    """创建全部表及 FTS5 索引（幂等）。"""
     async with engine.begin() as conn:
+        await conn.execute(text("PRAGMA journal_mode=WAL;"))
         await conn.run_sync(SQLModel.metadata.create_all)
+        await conn.execute(
+            text(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
+                    memory_id UNINDEXED,
+                    sender_id UNINDEXED,
+                    content,
+                    tokenized_content,
+                    tokenize='unicode61'
+                );
+                """
+            )
+        )
     logger.info("SQLite 表结构已就绪: %s", DB_FILE)
 
 
@@ -298,6 +359,166 @@ class ChannelSession(SQLModel, table=True):
 
 
 # --------------------------------------------------------------------------- #
+# 表 5：任务事件溯源（Event Sourcing）
+# --------------------------------------------------------------------------- #
+
+class TaskEvent(SQLModel, table=True):
+    """不可变任务生命周期事件日志，用于反思校准与统计。"""
+
+    __tablename__ = "task_events"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    task_id: Optional[int] = Field(default=None, index=True)
+    event_type: str = Field(index=True)
+    category: str = Field(default="general", index=True)
+    sender_id: str = Field(default="default", index=True)
+    planned_minutes: Optional[int] = Field(default=None)
+    actual_minutes: Optional[int] = Field(default=None)
+    defer_minutes: int = Field(default=0)
+    scheduled_hour: Optional[int] = Field(default=None)
+    payload_json: str = Field(default="{}")
+    created_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False, index=True),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 表 6：Agent 分层记忆（Episodic / Semantic）
+# --------------------------------------------------------------------------- #
+
+class AgentMemory(SQLModel, table=True):
+    """Agent 情景记忆与语义规则画像。"""
+
+    __tablename__ = "agent_memories"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    sender_id: str = Field(default="default", index=True)
+    memory_type: str = Field(index=True)
+    category: str = Field(default="general", index=True)
+    key: str = Field(default="", index=True)
+    content: str = Field(default="")
+    structured_json: str = Field(default="{}")
+    confidence: float = Field(default=0.7)
+    evidence_count: int = Field(default=1)
+    decay_rate: float = Field(default=0.02)
+    pinned: bool = Field(default=False)
+    embedding_json: str = Field(default="[]")
+    last_verified_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+    created_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 表 7：Agent 全链路追踪（Trace & Time-Travel Snapshot）
+# --------------------------------------------------------------------------- #
+
+class AgentTrace(SQLModel, table=True):
+    """全链路执行轨迹记录。"""
+
+    __tablename__ = "agent_traces"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    trace_id: str = Field(unique=True, index=True)
+    thread_id: Optional[str] = Field(default=None, index=True)
+    channel: str = Field(default="web")
+    sender_id: str = Field(default="default", index=True)
+    user_input: str = Field(default="")
+    path: str = Field(default="fast")
+    status: str = Field(default="completed")
+    nodes_json: str = Field(default="[]")
+    tool_calls_json: str = Field(default="[]")
+    solver_status: Optional[str] = Field(default=None)
+    solver_latency_ms: Optional[float] = Field(default=None)
+    memory_hits_json: str = Field(default="[]")
+    prompt_tokens: int = Field(default=0)
+    completion_tokens: int = Field(default=0)
+    total_tokens: int = Field(default=0)
+    estimated_cost_usd: float = Field(default=0.0)
+    total_latency_ms: float = Field(default=0.0)
+    guardrail_events_json: str = Field(default="[]")
+    snapshot_json: str = Field(default="{}")
+    created_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False, index=True),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 表 8：双向日历同步发件箱（Calendar Outbox）
+# --------------------------------------------------------------------------- #
+
+class CalendarOutbox(SQLModel, table=True):
+    """远端日历写操作失败补偿重试队列。"""
+
+    __tablename__ = "calendar_outbox"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    task_id: Optional[int] = Field(default=None, index=True)
+    provider: str
+    operation: str
+    payload_json: str = Field(default="{}")
+    status: str = Field(default="pending", index=True)
+    retry_count: int = Field(default=0)
+    max_retries: int = Field(default=5)
+    next_retry_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False, index=True),
+    )
+    last_error: Optional[str] = Field(default=None)
+    created_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 表 9：HITL 挂起线程绑定（Quote Reply 跨天恢复索引）
+# --------------------------------------------------------------------------- #
+
+class HitlThreadBinding(SQLModel, table=True):
+    """LangGraph HITL 中断 thread_id 与平台消息 ID 的持久化绑定。"""
+
+    __tablename__ = "hitl_thread_bindings"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    thread_id: str = Field(unique=True, index=True)
+    channel: str = Field(index=True)
+    sender_id: str = Field(index=True)
+    platform_msg_id: Optional[str] = Field(default=None, index=True)
+    calendar_snapshot_hash: str = Field(default="")
+    window_start: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime, nullable=True)
+    )
+    window_end: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime, nullable=True)
+    )
+    draft_summary: str = Field(default="")
+    status: str = Field(default="waiting", index=True)
+    created_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=datetime.now,
+        sa_column=Column(DateTime, nullable=False),
+    )
+
+
+# --------------------------------------------------------------------------- #
 # 序列化工具
 # --------------------------------------------------------------------------- #
 
@@ -331,15 +552,22 @@ __all__ = [
     "DATABASE_URL",
     "DATA_DIR",
     "DB_FILE",
+    "AgentMemory",
+    "AgentTrace",
+    "CalendarOutbox",
     "ChannelSession",
+    "HitlThreadBinding",
     "MessageBinding",
     "SystemConfig",
+    "TaskEvent",
     "TaskItem",
     "as_naive_datetime",
     "async_session_factory",
+    "configure_database",
     "create_db_and_tables",
     "datetime_to_iso",
     "engine",
+    "get_db_file",
     "get_session",
     "task_to_dict",
     "tasks_to_dicts",

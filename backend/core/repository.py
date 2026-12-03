@@ -15,14 +15,16 @@ import json
 import logging
 import secrets
 import string
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import delete, or_
 from sqlmodel import select
 
 from backend.core.database import (
+    CalendarOutbox,
     ChannelSession,
+    HitlThreadBinding,
     MessageBinding,
     SystemConfig,
     TaskItem,
@@ -248,8 +250,9 @@ class Repository:
             task = await session.get(TaskItem, task_id)
             if task is None:
                 return False
-            await session.delete(task)
             await session.execute(delete(MessageBinding).where(MessageBinding.task_id == task_id))
+            await session.execute(delete(CalendarOutbox).where(CalendarOutbox.task_id == task_id))
+            await session.delete(task)
             await session.commit()
 
         logger.info("任务已删除 #%s", task_id)
@@ -423,6 +426,214 @@ class Repository:
         if row is None or not row.context_token:
             return None
         return row.context_token
+
+    # ------------------------------------------------------------------ #
+    # HITL 挂起线程绑定（LangGraph Quote Reply 跨天恢复）
+    # ------------------------------------------------------------------ #
+    async def upsert_hitl_binding(
+        self,
+        *,
+        thread_id: str,
+        channel: str,
+        sender_id: str,
+        platform_msg_id: Optional[str] = None,
+        calendar_snapshot_hash: str = "",
+        window_start: Optional[datetime] = None,
+        window_end: Optional[datetime] = None,
+        draft_summary: str = "",
+        status: str = "waiting",
+    ) -> HitlThreadBinding:
+        """创建或更新 HITL 线程绑定。"""
+        now = datetime.now()
+        win_start = as_naive_datetime(window_start)
+        win_end = as_naive_datetime(window_end)
+        async with async_session_factory() as session:
+            result = await session.exec(
+                select(HitlThreadBinding).where(HitlThreadBinding.thread_id == str(thread_id))
+            )
+            row = result.first()
+            if row is None:
+                row = HitlThreadBinding(
+                    thread_id=str(thread_id),
+                    channel=str(channel),
+                    sender_id=str(sender_id),
+                    platform_msg_id=str(platform_msg_id) if platform_msg_id is not None else None,
+                    calendar_snapshot_hash=str(calendar_snapshot_hash or ""),
+                    window_start=win_start,
+                    window_end=win_end,
+                    draft_summary=str(draft_summary or ""),
+                    status=str(status or "waiting"),
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                row.channel = str(channel)
+                row.sender_id = str(sender_id)
+                if platform_msg_id is not None:
+                    row.platform_msg_id = str(platform_msg_id)
+                if calendar_snapshot_hash:
+                    row.calendar_snapshot_hash = str(calendar_snapshot_hash)
+                if win_start is not None:
+                    row.window_start = win_start
+                if win_end is not None:
+                    row.window_end = win_end
+                if draft_summary:
+                    row.draft_summary = str(draft_summary)
+                row.status = str(status or row.status)
+                row.updated_at = now
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
+
+    async def get_hitl_binding_by_msg_id(
+        self, channel: str, platform_msg_id: str
+    ) -> Optional[HitlThreadBinding]:
+        """按平台消息 ID 反查最新一条 HITL 线程绑定。"""
+        if not channel or not platform_msg_id:
+            return None
+        async with async_session_factory() as session:
+            result = await session.exec(
+                select(HitlThreadBinding)
+                .where(
+                    HitlThreadBinding.channel == str(channel),
+                    HitlThreadBinding.platform_msg_id == str(platform_msg_id),
+                )
+                .order_by(HitlThreadBinding.id.desc())
+                .limit(1)
+            )
+            return result.first()
+
+    async def get_active_hitl_binding(
+        self, channel: str, sender_id: str
+    ) -> Optional[HitlThreadBinding]:
+        """获取某会话最近一条处于 waiting 状态的 HITL 绑定。"""
+        if not channel or not sender_id:
+            return None
+        async with async_session_factory() as session:
+            result = await session.exec(
+                select(HitlThreadBinding)
+                .where(
+                    HitlThreadBinding.channel == str(channel),
+                    HitlThreadBinding.sender_id == str(sender_id),
+                    HitlThreadBinding.status == "waiting",
+                )
+                .order_by(HitlThreadBinding.updated_at.desc(), HitlThreadBinding.id.desc())
+                .limit(1)
+            )
+            return result.first()
+
+    async def update_hitl_binding_status(
+        self,
+        thread_id: str,
+        status: str,
+        *,
+        platform_msg_id: Optional[str] = None,
+        calendar_snapshot_hash: Optional[str] = None,
+    ) -> Optional[HitlThreadBinding]:
+        """更新 HITL 线程状态及可选的消息 ID / 日历快照哈希。"""
+        if not thread_id:
+            return None
+        async with async_session_factory() as session:
+            result = await session.exec(
+                select(HitlThreadBinding).where(HitlThreadBinding.thread_id == str(thread_id))
+            )
+            row = result.first()
+            if row is None:
+                return None
+            row.status = str(status)
+            if platform_msg_id is not None:
+                row.platform_msg_id = str(platform_msg_id)
+            if calendar_snapshot_hash is not None:
+                row.calendar_snapshot_hash = str(calendar_snapshot_hash)
+            row.updated_at = datetime.now()
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
+
+    # ------------------------------------------------------------------ #
+    # 日历同步发件箱（Outbox 补偿队列）
+    # ------------------------------------------------------------------ #
+    async def enqueue_calendar_outbox(
+        self,
+        *,
+        task_id: Optional[int],
+        provider: str,
+        operation: str,
+        payload: Dict[str, Any],
+        error: Optional[str] = None,
+        delay_seconds: int = 60,
+        max_retries: int = 5,
+    ) -> CalendarOutbox:
+        now = datetime.now()
+        row = CalendarOutbox(
+            task_id=task_id,
+            provider=str(provider),
+            operation=str(operation),
+            payload_json=_json_dumps(payload or {}),
+            status="pending",
+            retry_count=0,
+            max_retries=max_retries,
+            next_retry_at=now + timedelta(seconds=max(1, int(delay_seconds))),
+            last_error=str(error) if error else None,
+            created_at=now,
+            updated_at=now,
+        )
+        async with async_session_factory() as session:
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
+
+    async def list_due_calendar_outbox(
+        self, now: Optional[datetime] = None, limit: int = 50
+    ) -> List[CalendarOutbox]:
+        cutoff = as_naive_datetime(now) or datetime.now()
+        async with async_session_factory() as session:
+            result = await session.exec(
+                select(CalendarOutbox)
+                .where(
+                    CalendarOutbox.status == "pending",
+                    CalendarOutbox.next_retry_at <= cutoff,
+                )
+                .order_by(CalendarOutbox.next_retry_at.asc(), CalendarOutbox.id.asc())
+                .limit(limit)
+            )
+            return list(result.all())
+
+    async def mark_calendar_outbox_succeeded(self, outbox_id: int) -> Optional[CalendarOutbox]:
+        async with async_session_factory() as session:
+            row = await session.get(CalendarOutbox, int(outbox_id))
+            if row is None:
+                return None
+            row.status = "succeeded"
+            row.updated_at = datetime.now()
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
+
+    async def mark_calendar_outbox_failed(
+        self, outbox_id: int, error: str
+    ) -> Optional[CalendarOutbox]:
+        async with async_session_factory() as session:
+            row = await session.get(CalendarOutbox, int(outbox_id))
+            if row is None:
+                return None
+            now = datetime.now()
+            row.retry_count = (row.retry_count or 0) + 1
+            row.last_error = str(error)
+            row.updated_at = now
+            if row.retry_count >= (row.max_retries or 5):
+                row.status = "dead_letter"
+            else:
+                backoff_seconds = 60 * (2 ** row.retry_count)
+                row.next_retry_at = now + timedelta(seconds=backoff_seconds)
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return row
 
 
 # 全局单例：GPT 侧统一 `from backend.core.repository import repo`

@@ -33,3 +33,10 @@ google-auth-oauthlib>=1.2.0
 
 # ---- IANA Timezone Database (Required on Windows & slim Docker) ----
 tzdata>=2024.1
+
+# ---- LLM & Agent Runtime (Sprint 1-4) ----
+openai>=1.82.0
+langgraph>=0.4.0
+langgraph-checkpoint-sqlite>=2.0.0
+ortools>=9.11.0
+mcp>=1.6.0,<2.0.0
