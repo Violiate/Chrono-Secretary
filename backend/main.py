@@ -14,6 +14,7 @@ FastAPI 入口（DeepSeek 负责 / 阶段 D3）。
 访问 ``http://localhost:8000/`` 直接就是管理后台，同源调用 ``/api/*``。
 """
 
+import asyncio
 import logging
 import os
 import sys
@@ -34,12 +35,20 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
+from backend.agent.graph import close_checkpointer, init_checkpointer
+from backend.agent.llm_client import llm_client
+from backend.agent.memory import memory_manager
 from backend.api.routes import router
+from backend.calendars.manager import calendar_manager
 from backend.channels.manager import channel_manager
 from backend.core.config_manager import config_manager
 from backend.core.repository import repo
 from backend.core.scheduler import scheduler_manager
+from backend.protocols.a2a_negotiator import a2a_router
+from backend.protocols.mcp_client import mcp_client_manager
+from backend.protocols.mcp_server import create_mcp_asgi_app, mcp_lifespan
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,6 +98,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001
         logger.exception("配置总线初始化失败，将以默认配置继续运行: %s", exc)
 
+    # 2.5) LangGraph SQLite Checkpointer 与外部 MCP Client 初始化
+    try:
+        await init_checkpointer()
+        logger.info("✅ LangGraph Checkpointer 已就绪")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("LangGraph Checkpointer 初始化失败: %s", exc)
+
+    try:
+        await mcp_client_manager.initialize()
+        logger.info("✅ 外部 MCP Client 初始化完成 (工具数: %d)", len(mcp_client_manager.list_tool_metadata()))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("外部 MCP Client 初始化失败（将继续启动）: %s", exc)
+
     # 3) 调度器
     try:
         await scheduler_manager.start()
@@ -104,16 +126,50 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001
         logger.exception("消息渠道启动异常: %s", exc)
 
+    async def _outbox_flush_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(60)
+                await calendar_manager.flush_outbox()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("日历 Outbox 周期重试异常: %s", exc)
+
+    async def _memory_reflection_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                await memory_manager.run_reflection()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("记忆周期反思校准异常: %s", exc)
+
     logger.info("🚀 管理后台： http://localhost:8000/")
     logger.info("📆 ICS 订阅： http://localhost:8000/api/calendar/feed/<ics_feed_token>.ics")
 
+    bg_tasks: list[asyncio.Task[None]] = []
     try:
-        yield
+        async with mcp_lifespan():
+            bg_tasks = [
+                asyncio.create_task(_outbox_flush_loop(), name="calendar-outbox-flush"),
+                asyncio.create_task(_memory_reflection_loop(), name="memory-reflection"),
+            ]
+            yield
     finally:
         logger.info("正在关闭 Chrono Secretary…")
+        for task in bg_tasks:
+            task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+
         for name, closer in (
             ("消息渠道", channel_manager.stop_all),
             ("调度器", scheduler_manager.stop),
+            ("MCP 客户端", mcp_client_manager.close),
+            ("LangGraph Checkpointer", close_checkpointer),
+            ("LLM 连接池", llm_client.close),
         ):
             try:
                 await closer()
@@ -144,6 +200,7 @@ app.add_middleware(
 )
 
 app.include_router(router)
+app.include_router(a2a_router)
 
 
 # --------------------------------------------------------------------------- #
@@ -158,6 +215,36 @@ async def api_status() -> JSONResponse:
     except Exception:  # noqa: BLE001
         channels = {}
     return JSONResponse({"status": "ok", "channels": channels})
+
+
+class _MCPExactPathASGI:
+    """将无尾斜杠的精确 `/mcp` 请求直接转发给 MCP ASGI 应用，避免落入 StaticFiles('/') 返回 405。"""
+
+    def __init__(self, target_app: ASGIApp) -> None:
+        self.target_app = target_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http":
+            root_path = str(scope.get("root_path") or "")
+            updated_scope = dict(
+                scope,
+                path="/",
+                raw_path=b"/",
+                root_path=f"{root_path.rstrip('/')}/mcp",
+            )
+            await self.target_app(updated_scope, receive, send)
+            return
+        await self.target_app(scope, receive, send)
+
+
+_mcp_asgi_app = create_mcp_asgi_app()
+app.add_route(
+    "/mcp",
+    _MCPExactPathASGI(_mcp_asgi_app),
+    methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
+    include_in_schema=False,
+)
+app.mount("/mcp", _mcp_asgi_app)
 
 
 # --------------------------------------------------------------------------- #

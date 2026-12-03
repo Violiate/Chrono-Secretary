@@ -330,6 +330,9 @@
                 <button v-if="m.role === 'bot' && m.msgId" class="text-zinc-600 hover:text-zinc-900 font-medium" @click="quoteMsg(m)">
                   ↩ 引用此消息改期 / 销项
                 </button>
+                <button v-if="m.role === 'bot' && m.traceId" class="text-zinc-400 hover:text-zinc-800 font-mono" @click="inspectTrace(m.traceId)">
+                  #{{ m.traceId.slice(0, 8) }}
+                </button>
               </div>
             </div>
           </div>
@@ -661,6 +664,163 @@
         </div>
       </div>
     </section>
+
+    <!-- ==================== TAB 6: Agent Traces ==================== -->
+    <section v-show="activeTab === 'traces'" class="space-y-4">
+      <div class="panel p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-semibold text-zinc-900">Agent 执行链路追踪 (Traces)</h2>
+          <p class="text-xs text-zinc-500 mt-0.5">查看 Fast / Slow 双路径路由、CP-SAT 求解状态、工具权限审计与状态快照</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="tag-pill" :class="{ active: tracePathFilter === '' }" @click="tracePathFilter = ''; loadTraces()">全部路径</button>
+          <button class="tag-pill" :class="{ active: tracePathFilter === 'fast' }" @click="tracePathFilter = 'fast'; loadTraces()">Fast</button>
+          <button class="tag-pill" :class="{ active: tracePathFilter === 'slow' }" @click="tracePathFilter = 'slow'; loadTraces()">Slow</button>
+          <button class="btn-outline !py-1 !px-2.5 !text-xs" @click="loadTraces" :disabled="tracesLoading">
+            <i class="fa-solid fa-rotate-right text-[11px]" :class="tracesLoading ? 'fa-spin' : ''"></i> 刷新
+          </button>
+        </div>
+      </div>
+
+      <div class="panel divide-y divide-zinc-100">
+        <div v-if="!traces.length" class="py-14 text-center text-xs text-zinc-400">
+          {{ tracesLoading ? '正在加载追踪记录…' : '暂无 Agent 执行追踪记录，可在对话沙盒发送消息后查看' }}
+        </div>
+
+        <div v-for="tr in traces" :key="tr.trace_id" class="p-4 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700">{{ tr.trace_id }}</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-medium uppercase"
+                  :class="tr.path === 'slow' ? 'bg-zinc-900 text-white' : 'bg-zinc-100 text-zinc-700'">
+                  {{ tr.path }}
+                </span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                  :class="tr.status === 'completed' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : (tr.status === 'interrupted' ? 'bg-amber-50 text-amber-700 border border-amber-200' : (tr.status === 'blocked' || tr.status === 'error' ? 'bg-rose-50 text-rose-600 border border-rose-200' : 'bg-zinc-100 text-zinc-600'))">
+                  {{ tr.status }}
+                </span>
+                <span v-if="tr.solver_status" class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-50 border border-zinc-200 text-zinc-700">
+                  solver: {{ tr.solver_status }}
+                </span>
+              </div>
+              <p class="text-xs text-zinc-800 break-words">{{ tr.user_input || '（无输入文本）' }}</p>
+            </div>
+
+            <div class="flex items-center gap-4 text-[11px] text-zinc-500 tabular-nums shrink-0">
+              <span>tokens: <strong class="text-zinc-800">{{ tr.total_tokens || 0 }}</strong></span>
+              <span>耗时: <strong class="text-zinc-800">{{ Number(tr.total_latency_ms || 0).toFixed(1) }} ms</strong></span>
+              <span class="hidden sm:inline text-zinc-400">{{ fmtTime(tr.created_at) }}</span>
+              <button class="btn-outline !py-1 !px-2 !text-[11px]" @click="toggleTraceDetail(tr)">
+                {{ expandedTraceId === tr.trace_id ? '收起详情' : '查看链路' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 展开详情：节点 / 工具 / Guardrails / Snapshot -->
+          <div v-if="expandedTraceId === tr.trace_id" class="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-3 text-xs">
+            <div class="grid sm:grid-cols-2 gap-3">
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-semibold text-zinc-700">节点执行时间线 (Nodes)</div>
+                <div v-if="!(traceDetail(tr).nodes || []).length" class="text-[11px] text-zinc-400">无节点记录</div>
+                <div v-for="(nd, idx) in (traceDetail(tr).nodes || [])" :key="idx" class="rounded bg-white border border-zinc-200 px-2.5 py-1.5">
+                  <div class="flex items-center justify-between font-mono text-[11px]">
+                    <span class="text-zinc-900 font-medium">{{ nd.node }}</span>
+                    <span class="text-zinc-500">{{ Number(nd.duration_ms || 0).toFixed(2) }} ms</span>
+                  </div>
+                  <div v-if="nd.detail" class="text-[11px] text-zinc-500 mt-0.5 break-all font-mono">{{ formatJsonCompact(nd.detail) }}</div>
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-semibold text-zinc-700">工具调用与安全护栏 (Tools &amp; Guardrails)</div>
+                <div v-if="!(traceDetail(tr).tool_calls || []).length && !(traceDetail(tr).guardrail_events || []).length" class="text-[11px] text-zinc-400">无工具或护栏拦截记录</div>
+                <div v-for="(tc, idx) in (traceDetail(tr).tool_calls || [])" :key="'tc'+idx" class="rounded bg-white border border-zinc-200 px-2.5 py-1.5 space-y-0.5">
+                  <div class="flex items-center justify-between text-[11px]">
+                    <span class="font-mono font-medium text-zinc-900">{{ tc.tool }} <span class="text-zinc-400">({{ tc.tier }})</span></span>
+                    <span :class="tc.allowed ? 'text-emerald-600' : 'text-rose-600'" class="font-medium">
+                      {{ tc.allowed ? 'ALLOW' : ('BLOCK: ' + (tc.blocked_reason || 'denied')) }}
+                    </span>
+                  </div>
+                  <div v-if="tc.args_summary" class="text-[10px] text-zinc-500 font-mono truncate">args: {{ tc.args_summary }}</div>
+                  <div v-if="tc.result_summary" class="text-[10px] text-zinc-500 font-mono truncate">res: {{ tc.result_summary }}</div>
+                </div>
+                <div v-for="(ge, idx) in (traceDetail(tr).guardrail_events || [])" :key="'ge'+idx" class="rounded bg-rose-50/70 border border-rose-200 px-2.5 py-1.5 text-[11px] text-rose-700">
+                  <span class="font-mono font-semibold">{{ ge.event_type }}</span>
+                  <span v-if="ge.detail" class="ml-1.5 font-mono text-[10px]">{{ formatJsonCompact(ge.detail) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <div class="text-[11px] font-semibold text-zinc-700">时间旅行快照 (Snapshot)</div>
+              <pre class="rounded bg-white border border-zinc-200 p-2.5 text-[11px] font-mono text-zinc-700 overflow-x-auto max-h-48 thin-scroll">{{ JSON.stringify(traceDetail(tr).snapshot || {}, null, 2) }}</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 7: Memory 画像 ==================== -->
+    <section v-show="activeTab === 'memory'" class="space-y-4">
+      <div class="panel p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold text-zinc-900">个人记忆画像 (Memory 画像)</h2>
+            <p class="text-xs text-zinc-500 mt-0.5">管理语义偏好规则与情景记忆，支持固定重要偏好或手动触发反思校准</p>
+          </div>
+          <button class="btn-dark" @click="triggerReflection" :disabled="reflectingMemories">
+            <i class="fa-solid fa-wand-magic-sparkles text-[11px]"></i>
+            {{ reflectingMemories ? '正在反思校准…' : '触发反思校准' }}
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <input v-model.trim="memoryQuery" @keyup.enter="loadMemories" class="input-base !w-64" placeholder="搜索记忆内容或关键词…" />
+          <button class="btn-outline !py-1.5 !px-3 !text-xs" @click="loadMemories" :disabled="memoriesLoading">检索</button>
+          <div class="flex items-center gap-1.5 ml-auto">
+            <button class="tag-pill" :class="{ active: memoryTypeFilter === '' }" @click="memoryTypeFilter = ''; loadMemories()">全部</button>
+            <button class="tag-pill" :class="{ active: memoryTypeFilter === 'semantic' }" @click="memoryTypeFilter = 'semantic'; loadMemories()">semantic</button>
+            <button class="tag-pill" :class="{ active: memoryTypeFilter === 'episodic' }" @click="memoryTypeFilter = 'episodic'; loadMemories()">episodic</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel divide-y divide-zinc-100">
+        <div v-if="!memories.length" class="py-14 text-center text-xs text-zinc-400">
+          {{ memoriesLoading ? '正在加载记忆画像…' : '暂无匹配的记忆条目，可点击右上角「触发反思校准」生成行为规律' }}
+        </div>
+
+        <div v-for="mem in memories" :key="mem.id" class="p-4 flex flex-wrap items-start justify-between gap-3">
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+              <span class="px-1.5 py-0.5 rounded font-medium"
+                :class="mem.memory_type === 'semantic' ? 'bg-zinc-900 text-white' : 'bg-zinc-100 text-zinc-700'">
+                {{ mem.memory_type }}
+              </span>
+              <span class="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600">{{ mem.category || 'general' }}</span>
+              <span v-if="mem.key" class="font-mono text-zinc-500">{{ mem.key }}</span>
+              <span v-if="mem.pinned" class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-medium">已置顶</span>
+            </div>
+            <p class="text-xs sm:text-[13px] text-zinc-800 leading-relaxed break-words">{{ mem.content }}</p>
+            <div class="flex flex-wrap items-center gap-4 text-[11px] text-zinc-400 tabular-nums">
+              <span>置信度: <strong class="text-zinc-700">{{ Math.round(Number(mem.confidence || 0) * 100) }}%</strong></span>
+              <span>证据数: <strong class="text-zinc-700">{{ mem.evidence_count || 1 }}</strong></span>
+              <span>更新于 {{ fmtTime(mem.updated_at) }}</span>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <button class="btn-outline !py-1 !px-2.5 !text-xs" @click="toggleMemoryPin(mem)">
+              {{ mem.pinned ? '取消置顶' : '置顶' }}
+            </button>
+            <button class="btn-outline !py-1 !px-2.5 !text-xs hover:!text-rose-600" @click="deleteMemory(mem)">
+              删除
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- 新建 / 编辑任务弹窗 -->
@@ -809,7 +969,9 @@ const TAB_LIST = [
   { key: 'chat', icon: 'fa-regular fa-comment-dots', label: '对话沙盒' },
   { key: 'llm', icon: 'fa-solid fa-sliders', label: '模型与提醒' },
   { key: 'channels', icon: 'fa-solid fa-link', label: '接入渠道' },
-  { key: 'calendar', icon: 'fa-regular fa-calendar-check', label: '日历同步' }
+  { key: 'calendar', icon: 'fa-regular fa-calendar-check', label: '日历同步' },
+  { key: 'traces', icon: 'fa-solid fa-diagram-project', label: 'Agent Traces' },
+  { key: 'memory', icon: 'fa-solid fa-brain', label: 'Memory 画像' }
 ];
 
 Vue.createApp({
@@ -889,6 +1051,18 @@ Vue.createApp({
       calTesting: { caldav: false, google: false },
       calResult: { caldav: null, google: null },
 
+      traces: [],
+      tracesLoading: false,
+      tracePathFilter: '',
+      expandedTraceId: null,
+      traceDetailMap: {},
+
+      memories: [],
+      memoriesLoading: false,
+      memoryTypeFilter: '',
+      memoryQuery: '',
+      reflectingMemories: false,
+
       showAuthModal: false,
       authInput: '',
       adminPassword: localStorage.getItem('chrono_admin_password') || '',
@@ -964,6 +1138,10 @@ Vue.createApp({
         this.$nextTick(() => this.renderIcsQr());
       } else if (key === 'channels') {
         await this.loadConfig();
+      } else if (key === 'traces') {
+        await this.loadTraces();
+      } else if (key === 'memory') {
+        await this.loadMemories();
       }
     },
 
@@ -1112,7 +1290,10 @@ Vue.createApp({
     async refreshAll() {
       this.refreshing = true;
       try {
-        await Promise.all([this.loadConfig(), this.loadTasks()]);
+        const jobs = [this.loadConfig(), this.loadTasks()];
+        if (this.activeTab === 'traces') jobs.push(this.loadTraces());
+        if (this.activeTab === 'memory') jobs.push(this.loadMemories());
+        await Promise.all(jobs);
       } finally {
         this.refreshing = false;
       }
@@ -1277,7 +1458,7 @@ Vue.createApp({
       this.notify('已删除');
     },
 
-    addChat(role, text, msgId, quoteText) {
+    addChat(role, text, msgId, quoteText, traceId) {
       this.chatSeq += 1;
       const d = new Date();
       const p = n => String(n).padStart(2, '0');
@@ -1286,6 +1467,7 @@ Vue.createApp({
         role,
         text: String(text || ''),
         msgId: msgId || null,
+        traceId: traceId || null,
         quote: quoteText || '',
         time: `${p(d.getHours())}:${p(d.getMinutes())}`
       });
@@ -1307,7 +1489,7 @@ Vue.createApp({
           method: 'POST',
           body: { text, reply_to_msg_id: quoted ? quoted.msgId : null }
         });
-        this.addChat('bot', data.reply || '', data.message_id || null, '');
+        this.addChat('bot', data.reply || '', data.message_id || null, '', data.trace_id || null);
         // 发送完成后立即同步刷新任务看板数据，切回看板无需手动按 F5
         await this.loadTasks();
       } catch (e) {
@@ -1401,6 +1583,102 @@ Vue.createApp({
         this.notify('订阅链接已复制');
       } catch (e) {
         this.notify('请手动复制链接');
+      }
+    },
+
+    formatJsonCompact(v) {
+      if (typeof v === 'string') return v;
+      try { return JSON.stringify(v); } catch (e) { return String(v); }
+    },
+    traceDetail(tr) {
+      return this.traceDetailMap[tr.trace_id] || tr;
+    },
+    async loadTraces() {
+      this.tracesLoading = true;
+      try {
+        const params = new URLSearchParams({ limit: '50' });
+        if (this.tracePathFilter) params.set('path', this.tracePathFilter);
+        const data = await this.api('/api/agent/traces?' + params.toString());
+        this.traces = Array.isArray(data.traces) ? data.traces : [];
+      } catch (e) {
+        this.notify('读取 Traces 失败：' + e.message, 'error');
+      } finally {
+        this.tracesLoading = false;
+      }
+    },
+    async toggleTraceDetail(tr) {
+      if (this.expandedTraceId === tr.trace_id) {
+        this.expandedTraceId = null;
+        return;
+      }
+      this.expandedTraceId = tr.trace_id;
+      try {
+        const data = await this.api('/api/agent/traces/' + encodeURIComponent(tr.trace_id));
+        if (data && data.trace) {
+          this.traceDetailMap = Object.assign({}, this.traceDetailMap, { [tr.trace_id]: data.trace });
+        }
+      } catch (e) {}
+    },
+    async inspectTrace(traceId) {
+      if (!traceId) return;
+      this.activeTab = 'traces';
+      await this.loadTraces();
+      this.expandedTraceId = traceId;
+      try {
+        const data = await this.api('/api/agent/traces/' + encodeURIComponent(traceId));
+        if (data && data.trace) {
+          this.traceDetailMap = Object.assign({}, this.traceDetailMap, { [traceId]: data.trace });
+        }
+      } catch (e) {}
+    },
+
+    async loadMemories() {
+      this.memoriesLoading = true;
+      try {
+        const params = new URLSearchParams();
+        if (this.memoryTypeFilter) params.set('memory_type', this.memoryTypeFilter);
+        if (this.memoryQuery) params.set('q', this.memoryQuery);
+        const qs = params.toString();
+        const data = await this.api('/api/agent/memories' + (qs ? '?' + qs : ''));
+        this.memories = Array.isArray(data.memories) ? data.memories : [];
+      } catch (e) {
+        this.notify('读取记忆画像失败：' + e.message, 'error');
+      } finally {
+        this.memoriesLoading = false;
+      }
+    },
+    async toggleMemoryPin(mem) {
+      try {
+        await this.api('/api/agent/memories/' + mem.id, {
+          method: 'PATCH',
+          body: { pinned: !mem.pinned }
+        });
+        await this.loadMemories();
+        this.notify(!mem.pinned ? '已置顶记忆' : '已取消置顶');
+      } catch (e) {
+        this.notify('操作失败：' + e.message, 'error');
+      }
+    },
+    async deleteMemory(mem) {
+      try {
+        await this.api('/api/agent/memories/' + mem.id, { method: 'DELETE' });
+        await this.loadMemories();
+        this.notify('记忆已删除');
+      } catch (e) {
+        this.notify('删除失败：' + e.message, 'error');
+      }
+    },
+    async triggerReflection() {
+      if (this.reflectingMemories) return;
+      this.reflectingMemories = true;
+      try {
+        await this.api('/api/agent/memories/reflect', { method: 'POST', body: { sender_id: 'default' } });
+        await this.loadMemories();
+        this.notify('反思校准已完成');
+      } catch (e) {
+        this.notify('反思校准失败：' + e.message, 'error');
+      } finally {
+        this.reflectingMemories = false;
       }
     }
   },

@@ -18,9 +18,11 @@ import os
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from backend.agent.memory import memory_manager
+from backend.agent.tracer import agent_tracer
 from backend.calendars.ics_generator import ics_generator
 from backend.channels.manager import channel_manager
 from backend.calendars.manager import calendar_manager
@@ -31,6 +33,7 @@ from backend.core.orchestrator import orchestrator
 from backend.core.repository import repo
 from backend.core.scheduler import scheduler_manager
 from backend.core.schemas import ChannelType, UnifiedIncomingMessage
+from backend.protocols.mcp_client import mcp_client_manager
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,8 @@ SECRET_CONFIG_KEYS = (
     "google_client_secret",
     "google_refresh_token",
     "admin_password",
+    "embedding_api_key",
+    "mcp_bearer_token",
 )
 MASK_TOKEN = "••••••••"
 # 这两个键必须落库为非负整数列表，前端偶尔会传 ["10", 0] / "10,0" / [10.0]，
@@ -148,6 +153,14 @@ class TaskPayload(BaseModel):
     remind_advance_minutes: List[int] = Field(default_factory=list)
     sender_id: str = "default"
     source_channel: str = "web"
+
+
+class MemoryPinPayload(BaseModel):
+    pinned: bool
+
+
+class ReflectPayload(BaseModel):
+    sender_id: str = "default"
 
 
 # --------------------------------------------------------------------------- #
@@ -619,11 +632,8 @@ async def delete_task(task_id: int) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 网页对话模拟器（内置 IM，0 配置测试 NLU / 引用改期 / DDL 盘点）
+# 网页对话模拟器（内置 IM，0 配置测试 NLU / 引用改期 / DDL 盘点 / HITL 审批）
 # --------------------------------------------------------------------------- #
-_simulate_lock = asyncio.Lock()
-
-
 @router.post("/chat/simulate")
 async def chat_simulate(payload: ChatSimulatePayload) -> Dict[str, Any]:
     text = (payload.text or "").strip()
@@ -634,7 +644,7 @@ async def chat_simulate(payload: ChatSimulatePayload) -> Dict[str, Any]:
     simulated_msg_id = f"web-sim-{uuid.uuid4().hex[:12]}"
 
     # 说明：模拟器使用 TELEGRAM 渠道标识走同一条编排链路（ChannelType 是冻结枚举）。
-    # sender_id 固定为 web-simulator，且下面会临时屏蔽真实发送，绝不会骚扰真实用户。
+    # sender_id 固定为 web-simulator，并通过 reply_sink 在单次请求内捕获回复，绝不修改全局 channel_manager。
     message = UnifiedIncomingMessage(
         channel=ChannelType.TELEGRAM,
         sender_id=WEB_SIMULATOR_SENDER,
@@ -648,33 +658,15 @@ async def chat_simulate(payload: ChatSimulatePayload) -> Dict[str, Any]:
     sent: List[Tuple[str, str]] = []
 
     async def _capture_send(channel, recipient_id, out_text, context_token=None):
-        """假发送：只把消息收进内存，返回一个可被引用的本地消息 ID。"""
+        """请求作用域回复捕获器：只把消息收进内存，返回一个可被引用的本地消息 ID。"""
         msg_id = f"web-sim-{uuid.uuid4().hex[:12]}"
         sent.append((msg_id, str(out_text)))
         return msg_id
 
     reply_text = ""
     try:
-        # 挂接与恢复都在锁内完成：并发请求不会把「假发送」互相覆盖成永久状态
-        async with _simulate_lock:
-            original_send = getattr(channel_manager, "send_message", None)
-            patched = False
-            if original_send is not None:
-                try:
-                    channel_manager.send_message = _capture_send  # type: ignore[method-assign]
-                    patched = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("无法挂接模拟发送钩子（继续走真实发送）: %s", exc)
-
-            try:
-                reply = await orchestrator.handle_message(message)
-                reply_text = str(reply).strip() if reply is not None else ""
-            finally:
-                if patched and original_send is not None:
-                    try:
-                        channel_manager.send_message = original_send  # type: ignore[method-assign]
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("恢复 channel_manager.send_message 失败（已忽略）: %s", exc)
+        reply = await orchestrator.handle_message(message, reply_sink=_capture_send)
+        reply_text = str(reply).strip() if reply is not None else ""
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -686,15 +678,104 @@ async def chat_simulate(payload: ChatSimulatePayload) -> Dict[str, Any]:
 
     last_msg_id = sent[-1][0] if sent else None
     bound_task = None
+    bound_hitl = None
     if last_msg_id:
         bound_task = await repo.get_task_by_msg_id(ChannelType.TELEGRAM.value, last_msg_id)
+        bound_hitl = await repo.get_hitl_binding_by_msg_id(ChannelType.TELEGRAM.value, last_msg_id)
+        if bound_hitl is None:
+            active_hitl = await repo.get_active_hitl_binding(ChannelType.TELEGRAM.value, WEB_SIMULATOR_SENDER)
+            if active_hitl is not None and active_hitl.platform_msg_id == last_msg_id:
+                bound_hitl = active_hitl
+
+    trace_id: Optional[str] = None
+    get_trace_fn = getattr(orchestrator, "get_last_trace_id", None)
+    if callable(get_trace_fn):
+        trace_id = get_trace_fn(ChannelType.TELEGRAM.value, WEB_SIMULATOR_SENDER)
+
     return {
         "ok": True,
         "reply": reply_text,
-        "message_id": last_msg_id if bound_task is not None else None,
+        "message_id": last_msg_id if (bound_task is not None or bound_hitl is not None) else None,
         "intercepted": len(sent),
         "reply_to_msg_id": reply_to,
+        "trace_id": trace_id,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Agent 可观测性 / 记忆画像 / MCP 工具 / 日历 Outbox API
+# --------------------------------------------------------------------------- #
+@router.get("/agent/traces")
+async def list_agent_traces(
+    limit: int = Query(default=50, ge=1, le=500),
+    path: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    traces = await agent_tracer.list_traces(limit=limit, path=(path or None))
+    return {"ok": True, "traces": traces, "total": len(traces)}
+
+
+@router.get("/agent/traces/{trace_id}")
+async def get_agent_trace(trace_id: str) -> Dict[str, Any]:
+    trace = await agent_tracer.get_trace(trace_id)
+    if trace is None:
+        raise HTTPException(status_code=404, detail=f"Trace {trace_id} 不存在")
+    return {"ok": True, "trace": trace}
+
+
+@router.get("/agent/memories")
+async def list_agent_memories(
+    memory_type: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    sender_id: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    mtype = (memory_type or "").strip() or None
+    query_str = (q or "").strip() or None
+    sid = (sender_id or "").strip() or None
+    memories = await memory_manager.list_memories(
+        sender_id=sid,
+        memory_type=mtype,
+        q=query_str,
+    )
+    if mtype and query_str and sid:
+        memories = [m for m in memories if m.get("memory_type") == mtype]
+    return {"ok": True, "memories": memories, "total": len(memories)}
+
+
+@router.delete("/agent/memories/{memory_id}")
+async def delete_agent_memory(memory_id: int) -> Dict[str, Any]:
+    deleted = await memory_manager.delete_memory(memory_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"记忆 #{memory_id} 不存在")
+    return {"ok": True, "deleted": True, "id": memory_id}
+
+
+@router.patch("/agent/memories/{memory_id}")
+async def patch_agent_memory(memory_id: int, payload: MemoryPinPayload) -> Dict[str, Any]:
+    updated = await memory_manager.toggle_pin(memory_id, payload.pinned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"记忆 #{memory_id} 不存在")
+    return {"ok": True, "memory": updated}
+
+
+@router.post("/agent/memories/reflect")
+async def reflect_agent_memories(
+    payload: Optional[ReflectPayload] = Body(default=None),
+) -> Dict[str, Any]:
+    sender_id = (payload.sender_id if payload else "default") or "default"
+    result = await memory_manager.run_reflection(sender_id=sender_id)
+    return {"ok": True, "reflection": result}
+
+
+@router.get("/agent/mcp/tools")
+async def list_mcp_tools() -> Dict[str, Any]:
+    tools = mcp_client_manager.list_tool_metadata()
+    return {"ok": True, "tools": tools, "total": len(tools)}
+
+
+@router.post("/calendars/outbox/flush")
+async def flush_calendar_outbox() -> Dict[str, Any]:
+    stats = await calendar_manager.flush_outbox()
+    return {"ok": True, "stats": stats}
 
 
 # --------------------------------------------------------------------------- #
