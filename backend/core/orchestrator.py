@@ -5,24 +5,77 @@ import asyncio
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import logging
-from typing import Optional
+import time
+from typing import Any, Awaitable, Callable, Optional
+import uuid
 from zoneinfo import ZoneInfo
 
+from backend.agent.memory import memory_manager
+from backend.agent.router import dual_router
+from backend.agent.tracer import agent_tracer
 from backend.core.config_manager import config_manager
+from backend.core.database import as_naive_datetime, get_db_file
 from backend.core.nlu_engine import nlu_engine
 from backend.core.repository import repo
-from backend.core.schemas import ChannelType, IntentType, UnifiedIncomingMessage
+from backend.core.schemas import (
+    ChannelType,
+    IntentType,
+    RoutingPath,
+    TaskEventType,
+    UnifiedIncomingMessage,
+)
 
 logger = logging.getLogger(__name__)
 HINT = "💡 你可以随时【引用】本条消息回复‘推迟半小时’、‘改到明天3点’或‘已完成’，或在任意渠道直接发送‘#编号 推迟半小时’来跨端调整。"
 _RECIPIENTS_KEY = "_scheduler_channel_recipients"
+_MAX_SESSION_LOCKS = 4096
+
+ReplySink = Callable[..., Awaitable[Optional[str]]]
 
 
 class Orchestrator:
     def __init__(self) -> None:
-        # 消息处理串行化避免重复投递同时创建及引用更新互相覆盖。
-        self._lock = asyncio.Lock()
+        # 按 (channel, sender_id) 隔离会话锁，不同用户/渠道并发处理互不阻塞。
+        self._locks_guard = asyncio.Lock()
+        self._session_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
         self._seen: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+        self._last_trace_ids: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._recipients_lock = asyncio.Lock()
+        self._recipients_cache: Optional[dict[str, str]] = None
+        self._recipients_cache_db: Optional[str] = None
+
+    async def _get_session_lock(self, session_key: tuple[str, str]) -> asyncio.Lock:
+        async with self._locks_guard:
+            lock = self._session_locks.get(session_key)
+            if lock is not None:
+                self._session_locks.move_to_end(session_key)
+                return lock
+            lock = asyncio.Lock()
+            self._session_locks[session_key] = lock
+            if len(self._session_locks) > _MAX_SESSION_LOCKS:
+                for old_key, old_lock in list(self._session_locks.items()):
+                    if old_key == session_key:
+                        continue
+                    if not old_lock.locked():
+                        self._session_locks.pop(old_key, None)
+                    if len(self._session_locks) <= _MAX_SESSION_LOCKS:
+                        break
+            return lock
+
+    def _remember_trace_id(self, session_key: tuple[str, str], trace_id: str) -> None:
+        if session_key in self._last_trace_ids:
+            self._last_trace_ids.move_to_end(session_key)
+        self._last_trace_ids[session_key] = trace_id
+        while len(self._last_trace_ids) > _MAX_SESSION_LOCKS:
+            self._last_trace_ids.popitem(last=False)
+
+    def get_last_trace_id(self, channel: str, sender_id: str) -> Optional[str]:
+        ch = str(getattr(channel, "value", channel) or "web")
+        sid = str(sender_id or "default")
+        tid = self._last_trace_ids.get((ch, sid))
+        if tid:
+            return tid
+        return agent_tracer.get_last_trace_id(ch, sid)
 
     def _local(self, value: datetime) -> datetime:
         tz = ZoneInfo(config_manager.get("timezone", "Asia/Shanghai"))
@@ -30,13 +83,19 @@ class Orchestrator:
 
     async def _record_channel_recipient(self, channel_val: str, sender_id: str) -> dict[str, str]:
         """记录用户在各 IM 渠道的活跃账号 ID，用于跨渠道同步卡片与跨端提醒投递。"""
-        all_cfgs = await repo.get_all_configs()
-        mapping = dict(all_cfgs.get(_RECIPIENTS_KEY) or {}) if isinstance(all_cfgs.get(_RECIPIENTS_KEY), dict) else {}
-        if sender_id and sender_id not in ("web-simulator", "default"):
-            if mapping.get(channel_val) != sender_id:
-                mapping[channel_val] = sender_id
-                await repo.update_configs({_RECIPIENTS_KEY: mapping})
-        return mapping
+        async with self._recipients_lock:
+            current_db = str(get_db_file())
+            if self._recipients_cache is None or self._recipients_cache_db != current_db:
+                all_cfgs = await repo.get_all_configs()
+                raw_map = all_cfgs.get(_RECIPIENTS_KEY)
+                self._recipients_cache = dict(raw_map) if isinstance(raw_map, dict) else {}
+                self._recipients_cache_db = current_db
+            mapping = self._recipients_cache
+            if sender_id and sender_id not in ("web-simulator", "default"):
+                if mapping.get(channel_val) != sender_id:
+                    mapping[channel_val] = sender_id
+                    await repo.update_configs({_RECIPIENTS_KEY: mapping})
+            return mapping
 
     async def _find_task_by_target(self, target_str: str):
         """支持免引用跨端操作：按 '#12' 编号或事项标题关键词查找待办任务。"""
@@ -55,28 +114,166 @@ class Orchestrator:
             raise ValueError("匹配到多个同名或相似任务，请引用具体任务或使用 #编号")
         return matches[0] if matches else None
 
-    async def handle_message(self, msg: UnifiedIncomingMessage) -> Optional[str]:
+    @staticmethod
+    def _infer_fast_event_type(task: Any, msg: UnifiedIncomingMessage, nlu_preview: Any) -> tuple[TaskEventType, int]:
+        status = str(getattr(task, "status", "pending") or "pending").lower()
+        if status == "completed":
+            ref_dt = as_naive_datetime(getattr(task, "deadline", None) or getattr(task, "start_time", None))
+            if ref_dt is not None and ref_dt < datetime.now():
+                return TaskEventType.OVERDUE_COMPLETED, 0
+            return TaskEventType.COMPLETED, 0
+        if status == "cancelled":
+            return TaskEventType.CANCELLED, 0
+        if msg.reply_to_msg_id or (nlu_preview is not None and getattr(nlu_preview, "intent", None) == IntentType.MODIFY_TASK):
+            snooze = int(getattr(nlu_preview, "snooze_minutes", 0) or 0) if nlu_preview is not None else 0
+            if snooze > 0:
+                return TaskEventType.DEFERRED, snooze
+            return TaskEventType.RESCHEDULED, 0
+        return TaskEventType.CREATED, 0
+
+    async def handle_message(
+        self,
+        msg: UnifiedIncomingMessage,
+        reply_sink: Optional[ReplySink] = None,
+    ) -> Optional[str]:
+        session_key = (msg.channel.value, msg.sender_id)
         key = (msg.channel.value, msg.sender_id, msg.message_id)
-        async with self._lock:
+        session_lock = await self._get_session_lock(session_key)
+
+        async with session_lock:
             if msg.context_token:
                 await repo.save_context_token(msg.channel.value, msg.sender_id, msg.context_token)
-            recipients_map = await self._record_channel_recipient(msg.channel.value, msg.sender_id)
+            await self._record_channel_recipient(msg.channel.value, msg.sender_id)
             if msg.message_id and key in self._seen:
                 return self._seen[key]
+
+            decision = await dual_router.route(msg)
+            trace_ctx = agent_tracer.start_trace(
+                channel=msg.channel.value,
+                sender_id=msg.sender_id,
+                user_input=msg.text,
+                path=decision.path.value,
+                thread_id=decision.thread_id,
+            )
+            self._remember_trace_id(session_key, trace_ctx.trace_id)
+
+            task = None
+            interrupted = False
+            thread_id = decision.thread_id
+            committed_task_ids: list[int] = []
+            trace_status = "completed"
+
+            if decision.path == RoutingPath.FAST:
+                fast_started = time.perf_counter()
+                try:
+                    text, task = await self._process(msg)
+                except ValueError as exc:
+                    text, task = f"无法保存：{exc}。请补充或修正任务信息。", None
+                except Exception:
+                    logger.exception("消息处理失败 channel=%s message=%s", msg.channel.value, msg.message_id)
+                    text, task = "处理时遇到错误，请先查询待办列表确认是否已保存，再重试。", None
+                fast_ms = (time.perf_counter() - fast_started) * 1000.0
+                agent_tracer.record_node(
+                    trace_ctx,
+                    "fast_path_nlu",
+                    fast_ms,
+                    {"reason": decision.reason, "router_ms": decision.latency_ms},
+                )
+                if task is not None:
+                    try:
+                        evt_type, defer_mins = self._infer_fast_event_type(task, msg, decision.nlu_preview)
+                        start_dt = as_naive_datetime(getattr(task, "start_time", None))
+                        end_dt = as_naive_datetime(getattr(task, "end_time", None))
+                        dl_dt = as_naive_datetime(getattr(task, "deadline", None))
+                        planned_mins = (
+                            max(1, int((end_dt - start_dt).total_seconds() // 60))
+                            if (start_dt is not None and end_dt is not None and end_dt > start_dt)
+                            else None
+                        )
+                        ref_dt = start_dt or dl_dt
+                        await memory_manager.record_event(
+                            task.id,
+                            evt_type,
+                            sender_id=msg.sender_id,
+                            planned_minutes=planned_mins,
+                            defer_minutes=defer_mins,
+                            scheduled_hour=ref_dt.hour if ref_dt is not None else None,
+                            payload={"channel": msg.channel.value, "path": "fast"},
+                        )
+                    except Exception:
+                        logger.debug("Fast Path 记录 task_events 失败（已忽略）", exc_info=True)
+            else:
+                from backend.agent.graph import agent_graph
+
+                thread_id = thread_id or f"hitl-{uuid.uuid4().hex[:16]}"
+                trace_ctx.thread_id = thread_id
+                try:
+                    if decision.resume_hitl:
+                        outcome = await agent_graph.resume(
+                            thread_id=thread_id,
+                            trace_id=trace_ctx.trace_id,
+                            human_input=msg.text,
+                            trace_ctx=trace_ctx,
+                        )
+                    else:
+                        outcome = await agent_graph.invoke_new(
+                            thread_id=thread_id,
+                            trace_id=trace_ctx.trace_id,
+                            channel=msg.channel.value,
+                            sender_id=msg.sender_id,
+                            user_text=msg.text,
+                            reply_to_msg_id=msg.reply_to_msg_id,
+                            trace_ctx=trace_ctx,
+                        )
+                    text = str(outcome.get("reply") or "").strip() or "已处理完成。"
+                    interrupted = bool(outcome.get("interrupted"))
+                    committed_task_ids = list(outcome.get("created_or_updated_task_ids") or [])
+                    if interrupted:
+                        trace_status = "interrupted"
+                        await repo.upsert_hitl_binding(
+                            thread_id=thread_id,
+                            channel=msg.channel.value,
+                            sender_id=msg.sender_id,
+                            calendar_snapshot_hash=str(outcome.get("calendar_snapshot_hash") or ""),
+                            window_start=as_naive_datetime(outcome.get("window_start")),
+                            window_end=as_naive_datetime(outcome.get("window_end")),
+                            draft_summary=text[:500],
+                            status="waiting",
+                        )
+                    else:
+                        if outcome.get("error"):
+                            trace_status = "blocked" if "injection" in str(outcome.get("error")) else "error"
+                        if committed_task_ids:
+                            task = await repo.get_task(committed_task_ids[0])
+                except Exception:
+                    logger.exception("Slow Path 处理失败 channel=%s message=%s", msg.channel.value, msg.message_id)
+                    text = "智能规划处理时遇到异常，请稍后重试或拆分为单条任务。"
+                    trace_status = "error"
+
             try:
-                text, task = await self._process(msg)
-            except ValueError as exc:
-                text, task = f"无法保存：{exc}。请补充或修正任务信息。", None
+                await agent_tracer.finish_trace(trace_ctx, status=trace_status)
             except Exception:
-                logger.exception("消息处理失败 channel=%s message=%s", msg.channel.value, msg.message_id)
-                text, task = "处理时遇到错误，请先查询待办列表确认是否已保存，再重试。", None
+                logger.debug("AgentTracer finish_trace 失败（已忽略）", exc_info=True)
+
             # 即使渠道离线，仍返回文案供网页模拟接口展示（仅在当前发起渠道回复，不跨渠道群发）
-            from backend.channels.manager import channel_manager
             try:
-                sent_id = await channel_manager.send_message(
-                    msg.channel, msg.sender_id, text, context_token=msg.context_token)
-                if sent_id and task is not None:
-                    await repo.bind_message_to_task(msg.channel.value, str(sent_id), task.id)
+                if reply_sink is not None:
+                    sent_id = await reply_sink(
+                        msg.channel, msg.sender_id, text, context_token=msg.context_token
+                    )
+                else:
+                    from backend.channels.manager import channel_manager
+
+                    sent_id = await channel_manager.send_message(
+                        msg.channel, msg.sender_id, text, context_token=msg.context_token
+                    )
+                if sent_id:
+                    if interrupted and thread_id:
+                        await repo.update_hitl_binding_status(
+                            thread_id, "waiting", platform_msg_id=str(sent_id)
+                        )
+                    elif task is not None and task.id is not None:
+                        await repo.bind_message_to_task(msg.channel.value, str(sent_id), task.id)
             except Exception:
                 logger.exception("回复发送或引用绑定失败 message=%s", msg.message_id)
             if msg.message_id:
